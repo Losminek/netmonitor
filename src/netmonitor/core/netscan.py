@@ -16,7 +16,8 @@ import socket
 import struct
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
@@ -56,6 +57,7 @@ class Host:
     ports: tuple[int, ...] = ()
     is_self: bool = False
     is_gateway: bool = False
+    via: str = ""                      # ping | arp | tcp – čím se ověřilo, že zařízení žije
 
     @property
     def sort_key(self) -> int:
@@ -82,7 +84,7 @@ class ScanStats:
     alive: int = 0
     detail_done: int = 0
     detail_total: int = 0
-    phase: str = ""             # ping | arp | details | done | cancelled
+    phase: str = ""             # ping | arp | tcp | details | done | cancelled
     errors: list[str] = field(default_factory=list)
 
 
@@ -290,19 +292,171 @@ def tcp_open(ip: str, port: int, timeout: float = PORT_TIMEOUT_S) -> bool:
         return False
 
 
+# ---------------------------------------------------------------------------- ověření, že zařízení žije
+
+TCP_PROBE_TIMEOUT_S = 0.8
+DISCOVERY_PORTS = (22, 80, 443, 445, 3389)
+_SIO_TCP_INITIAL_RTO = 0x98000011          # _WSAIOW(IOC_VENDOR, 17), Windows 8+
+_win_fast_probe: bool | None = None
+
+
+def _windows_no_syn_retries(sock: socket.socket) -> bool:
+    """Windows po odmítnutí (RST) zkouší spojení ještě dvakrát a „odmítnuto“ ohlásí až asi po 2 s.
+
+    SIO_TCP_INITIAL_RTO s MaxSynRetransmissions = TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS to vypne.
+    """
+    import ctypes
+    from ctypes import wintypes
+    ws2 = ctypes.windll.ws2_32
+    ws2.WSAIoctl.argtypes = [ctypes.c_size_t, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p,
+                             wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p, ctypes.c_void_p]
+    ws2.WSAIoctl.restype = ctypes.c_int
+    params = struct.pack("<HBx", 0xFFFF, 0xFE)   # Rtt = výchozí, bez opakování SYN
+    buf = ctypes.create_string_buffer(params, len(params))
+    returned = wintypes.DWORD(0)
+    return ws2.WSAIoctl(sock.fileno(), _SIO_TCP_INITIAL_RTO, buf, len(params), None, 0,
+                        ctypes.byref(returned), None, None) == 0
+
+
+def tcp_probe(ip: str, port: int, timeout: float = TCP_PROBE_TIMEOUT_S) -> str | None:
+    """"open", "refused" (zařízení žije, port je zavřený), nebo None (nic neodpovědělo)."""
+    global _win_fast_probe
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if sys.platform == "win32":
+            try:
+                fast = _windows_no_syn_retries(sock)
+            except (OSError, AttributeError):
+                fast = False
+            if _win_fast_probe is None:
+                _win_fast_probe = fast
+                if not fast:
+                    log.info("Windows nepodporuje SIO_TCP_INITIAL_RTO; odmítnutí TCP se čeká déle")
+            if not fast:
+                timeout = max(timeout, 2.6)
+        sock.settimeout(timeout)
+        sock.connect((ip, port))
+        return "open"
+    except ConnectionRefusedError:
+        return "refused"
+    except OSError:
+        return None
+    finally:
+        sock.close()
+
+
+def windows_arp_probe(ip: str) -> str | None:
+    """Aktivní ARP dotaz přes iphlpapi!SendARP (bez práv správce). MAC, nebo None když nikdo neodpověděl."""
+    import ctypes
+    from ctypes import wintypes
+    iphlpapi = ctypes.windll.iphlpapi
+    iphlpapi.SendARP.argtypes = [wintypes.ULONG, wintypes.ULONG, ctypes.c_void_p, ctypes.POINTER(wintypes.ULONG)]
+    iphlpapi.SendARP.restype = wintypes.DWORD
+    dest = struct.unpack("<L", socket.inet_aton(ip))[0]      # IPAddr = adresa v pořadí bajtů sítě
+    buf = (ctypes.c_ubyte * 8)()
+    length = wintypes.ULONG(8)
+    if iphlpapi.SendARP(dest, 0, buf, ctypes.byref(length)) != 0 or length.value != 6:
+        return None
+    raw = bytes(buf[:6])
+    if raw == b"\x00" * 6 or raw[0] & 1:
+        return None
+    return format_mac(raw)
+
+
+_NEIGH = re.compile(r"^(?P<ip>(?:\d{1,3}\.){3}\d{1,3})\s.*?(?:lladdr\s+(?P<mac>\S+)\s.*?)?(?P<state>[A-Z]+)\s*$")
+LIVE_STATES = {"REACHABLE", "PERMANENT", "NOARP"}
+PENDING_STATES = {"DELAY", "PROBE", "STALE"}
+
+
+def parse_neighbors(text: str) -> dict[str, tuple[str, str]]:
+    """IP → (MAC, stav) z `ip -4 neigh show`. Stav REACHABLE = čerstvá odpověď, STALE = starý záznam."""
+    out: dict[str, tuple[str, str]] = {}
+    for line in text.splitlines():
+        m = _NEIGH.match(line.strip())
+        if not m:
+            continue
+        mac = ""
+        if m.group("mac"):
+            try:
+                raw = parse_mac(m.group("mac"))
+                if raw != b"\x00" * 6 and not raw[0] & 1:
+                    mac = format_mac(raw)
+            except ValueError:
+                pass
+        out[m.group("ip")] = (mac, m.group("state"))
+    return out
+
+
+def linux_neighbors() -> dict[str, tuple[str, str]] | None:
+    """Tabulka sousedů se stavy; None, pokud `ip` v systému není (pak se použije /proc/net/arp)."""
+    text = run_cmd(["ip", "-4", "neigh", "show"], timeout=5)
+    return None if text is None else parse_neighbors(text)
+
+
+def default_arp_probe():
+    return windows_arp_probe if sys.platform == "win32" else None
+
+
+def default_neighbors():
+    return linux_neighbors if sys.platform.startswith("linux") else None
+
+
 # ---------------------------------------------------------------------------- sken
+
+class _Pool:
+    """Pracovní vlákna, která při přerušení nečekají na rozběhnuté dotazy (DNS na Windows trvá i sekundy)."""
+
+    def __init__(self, workers: int, name: str):
+        self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=name)
+
+    def run(self, jobs: list, fn: Callable, cancelled: Callable[[], bool], on_result: Callable) -> bool:
+        """Spustí fn(*job) pro každou úlohu; on_result(job, výsledek_nebo_None). False = přerušeno."""
+        futures = {self.pool.submit(fn, *job): job for job in jobs}
+        pending = set(futures)
+        try:
+            while pending:
+                if cancelled():
+                    return False
+                done, pending = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    try:
+                        result = fut.result()
+                    except Exception:  # noqa: BLE001 – chyba jedné adresy nesmí zastavit sken
+                        result = None
+                    on_result(futures[fut], result)
+            return not cancelled()
+        finally:
+            self.pool.shutdown(wait=not cancelled(), cancel_futures=True)
+
 
 def scan(addresses: Iterable[str], ping: Callable[[str, float], float | None],
          on_host: Callable[[Host], None], *, cancelled: Callable[[], bool] = lambda: False,
          on_progress: Callable[[ScanStats], None] = lambda s: None, ports: bool = True,
          self_ip: str = "", self_mac: str = "", gateway: str = "",
-         arp: Callable[[], dict[str, str]] = read_arp_table, names: Callable[[str], str] = host_name,
-         port_check: Callable[[str, int], bool] = tcp_open, workers: int = 64) -> ScanStats:
-    """Prohledá adresy. on_host dostává nové i doplněné záznamy (podle IP); volá se z pracovních vláken."""
+         local_net: str | ipaddress.IPv4Network | None = None,
+         arp: Callable[[], dict[str, str]] = read_arp_table,
+         arp_probe: Callable[[str], str | None] | None | str = "auto",
+         neighbors: Callable[[], dict[str, tuple[str, str]] | None] | None | str = "auto",
+         names: Callable[[str], str] = host_name, port_check: Callable[[str, int], bool] = tcp_open,
+         probe: Callable[[str, int], str | None] = tcp_probe, sleep: Callable[[float], None] = time.sleep,
+         neighbor_wait_s: float = 9.0, workers: int = 64) -> ScanStats:
+    """Prohledá adresy. on_host dostává nové i doplněné záznamy (podle IP); volá se z pracovních vláken.
+
+    Živé zařízení = odpověď na ping, NEBO (ve vlastní síti) čerstvá odpověď na ARP, NEBO (mimo vlastní
+    síť, za routerem) jakákoli odpověď na TCP včetně odmítnutí. Starý záznam v ARP tabulce nestačí.
+    """
     targets = list(addresses)
     stats = ScanStats(total=len(targets), phase="ping")
     found: dict[str, Host] = {}
     lock = threading.Lock()
+    if arp_probe == "auto":
+        arp_probe = default_arp_probe()
+    if neighbors == "auto":
+        neighbors = default_neighbors()
+    net = ipaddress.IPv4Network(local_net, strict=False) if isinstance(local_net, str) and local_net else local_net
+
+    def is_local(ip: str) -> bool:
+        return net is not None and ipaddress.IPv4Address(ip) in net
 
     def update(ip: str, **changes) -> None:
         with lock:
@@ -314,85 +468,133 @@ def scan(addresses: Iterable[str], ping: Callable[[str, float], float | None],
     def progress() -> None:
         on_progress(replace(stats, errors=list(stats.errors)))
 
+    def stop() -> ScanStats:
+        stats.phase = "cancelled"
+        progress()
+        return stats
+
     if not targets:
         stats.phase = "done"
         progress()
         return stats
 
     # 1) ping
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="netscan-ping") as pool:
-        futures = {pool.submit(ping, ip, PING_TIMEOUT_S): ip for ip in targets}
-        for fut in as_completed(futures):
-            ip = futures[fut]
-            stats.pinged += 1
-            try:
-                rtt = fut.result()
-            except Exception as exc:  # noqa: BLE001 – chyba jedné adresy nesmí zastavit sken
-                rtt = None
-                stats.errors.append(f"{ip}: {exc}")
-            if rtt is not None:
-                update(ip, rtt_ms=rtt)
-            if stats.pinged % 16 == 0 or stats.pinged == stats.total:
-                progress()
-            if cancelled():
-                for f in futures:
-                    f.cancel()
-                break
-    if cancelled():
-        stats.phase = "cancelled"
-        progress()
-        return stats
+    def on_ping(job, rtt):
+        stats.pinged += 1
+        if rtt is not None:
+            update(job[0], rtt_ms=rtt, via="ping")
+        if stats.pinged % 16 == 0 or stats.pinged == stats.total:
+            progress()
 
-    # 2) ARP: MAC u odpovídajících a zařízení, která ping blokují
+    if not _Pool(workers, "netscan-ping").run([(ip, PING_TIMEOUT_S) for ip in targets], ping, cancelled, on_ping):
+        return stop()
+
+    # 2) zařízení, která ping blokují
     stats.phase = "arp"
     progress()
-    wanted = set(targets)
+    silent = [ip for ip in targets if ip not in found]
+    local_silent = [ip for ip in silent if is_local(ip)]
+    remote_silent = [ip for ip in silent if not is_local(ip)]
+    macs: dict[str, str] = {}
+    fallback_table = False
+
+    if local_silent and callable(arp_probe):
+        # Windows: aktivní ARP dotaz – odpověď je čerstvá, starý záznam v tabulce nehraje roli.
+        def on_arp(job, mac):
+            if mac:
+                macs[job[0]] = mac
+                update(job[0], mac=mac, vendor=vendor_for(mac), via="arp")
+        if not _Pool(max(workers, 128), "netscan-arp").run([(ip,) for ip in local_silent], arp_probe,
+                                                             cancelled, on_arp):
+            return stop()
+    elif local_silent and callable(neighbors) and (table := neighbors()) is not None:
+        # Linux: ping vyvolal ARP. Čekáme, až jádro ověří i staré záznamy (DELAY/PROBE → REACHABLE/FAILED).
+        waiting = set(local_silent)
+        deadline = neighbor_wait_s
+        while waiting:
+            for ip in list(waiting):
+                mac, state = table.get(ip, ("", "FAILED"))
+                if state in LIVE_STATES and mac:
+                    macs[ip] = mac
+                    update(ip, mac=mac, vendor=vendor_for(mac), via="arp")
+                    waiting.discard(ip)
+                elif state not in PENDING_STATES:
+                    waiting.discard(ip)
+            if not waiting or deadline <= 0 or cancelled():
+                break
+            sleep(1.0)
+            deadline -= 1.0
+            table = neighbors() or {}
+        if cancelled():
+            return stop()
+    elif local_silent:
+        fallback_table = True                           # macOS / bez `ip`: tabulka ARP bez stavů
+
+    if remote_silent:
+        # Za routerem ARP nefunguje: živé je i zařízení, které TCP spojení odmítne.
+        stats.phase = "tcp"
+        progress()
+        refused: dict[str, bool] = {}
+
+        def on_probe(job, result):
+            if result:
+                refused[job[0]] = refused.get(job[0], True) and result == "refused"
+        if not _Pool(max(workers, 128), "netscan-tcp").run([(ip, port) for ip in remote_silent
+                                                            for port in DISCOVERY_PORTS], probe, cancelled, on_probe):
+            return stop()
+        only_refused = [ip for ip, r in refused.items() if r]
+        if len(only_refused) > 16 and len(only_refused) > 0.5 * len(remote_silent):
+            # Firewall, který odmítá za všechny adresy – odmítnutí pak nic neznamená.
+            stats.errors.append("Firewall v cestě odmítá spojení za všechny adresy; zařízení bez otevřeného "
+                                "portu nelze rozlišit.")
+            refused = {ip: r for ip, r in refused.items() if not r}
+        for ip in refused:
+            update(ip, via="tcp")
+
+    # MAC adresy z tabulky ARP – jen pro už ověřená zařízení (kromě macOS, kde jiný zdroj není)
     try:
         table = arp()
     except Exception as exc:  # noqa: BLE001
         table = {}
         stats.errors.append(f"ARP: {exc}")
+    wanted = set(targets)
     for ip, mac in table.items():
-        if ip in wanted:
-            update(ip, mac=mac, vendor=vendor_for(mac))
+        if ip in wanted and ip not in macs and (ip in found or (fallback_table and is_local(ip))):
+            update(ip, mac=mac, vendor=vendor_for(mac), **({} if ip in found else {"via": "arp"}))
     if self_ip in wanted and self_mac:
-        update(self_ip, mac=format_mac(self_mac) if _MAC.fullmatch(self_mac) else self_mac,
+        update(self_ip, mac=format_mac(parse_mac(self_mac)) if _MAC.fullmatch(self_mac) else self_mac,
                vendor=vendor_for(self_mac))
     with lock:
         alive = sorted(found, key=lambda a: int(ipaddress.IPv4Address(a)))
     stats.alive = len(alive)
+    if cancelled():
+        return stop()
 
-    # 3) názvy a 4) porty – souběžně, porty jen u nalezených zařízení
+    # 3) názvy a 4) porty – souběžně, jen u nalezených zařízení
     stats.phase = "details"
     progress()
     jobs = [("name", ip, 0) for ip in alive]
     if ports:
         jobs += [("port", ip, port) for ip in alive for port, _ in PORTS]
-    open_ports: dict[str, list[int]] = {}
     stats.detail_total = len(jobs)
-    with ThreadPoolExecutor(max_workers=max(workers, 96), thread_name_prefix="netscan-detail") as pool:
-        futures = {pool.submit(names if kind == "name" else port_check, *((ip,) if kind == "name" else (ip, port))):
-                   (kind, ip, port) for kind, ip, port in jobs}
-        for fut in as_completed(futures):
-            kind, ip, port = futures[fut]
-            stats.detail_done += 1
-            try:
-                value = fut.result()
-            except Exception:  # noqa: BLE001
-                value = None
-            if kind == "name" and value:
-                update(ip, name=str(value)[:80])
-            elif kind == "port" and value:
-                open_ports.setdefault(ip, []).append(port)
-                update(ip, ports=tuple(sorted(open_ports[ip])))
-            if stats.detail_done % 32 == 0:
-                progress()
-            if cancelled():
-                for f in futures:
-                    f.cancel()
-                stats.phase = "cancelled"
-                progress()
-                return stats
+    open_ports: dict[str, list[int]] = {}
+
+    def detail(kind, ip, port):
+        return names(ip) if kind == "name" else port_check(ip, port)
+
+    def on_detail(job, value):
+        kind, ip, port = job
+        stats.detail_done += 1
+        if kind == "name" and value:
+            update(ip, name=str(value)[:80])
+        elif kind == "port" and value:
+            open_ports.setdefault(ip, []).append(port)
+            update(ip, ports=tuple(sorted(open_ports[ip])))
+        if stats.detail_done % 32 == 0:
+            progress()
+
+    if not _Pool(max(workers, 96), "netscan-detail").run(jobs, detail, cancelled, on_detail):
+        return stop()
     stats.phase = "done"
     progress()
     return stats
