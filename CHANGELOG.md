@@ -1,5 +1,9 @@
 # Změny
 
+## 1.4.9
+- **Aktualizace vždy na nejnovější verzi**: před stažením se aplikace znovu zeptá GitHubu, takže starší nabídka (např. „Aktualizovat na 1.4.7“, když už vyšla 1.4.8) nainstaluje nejnovější verzi. Okno Aktualizace se při otevření samo obnoví.
+- Kontrola nových verzí každou hodinu místo každých 6 hodin.
+
 ## 1.4.8
 - **Skenovat síť – historie**: po každém dokončeném skenu se výsledek uloží (jen v tomto počítači, zvlášť pro každý rozsah). Další sken ukáže ve sloupci **Změna** nová zařízení, zmizelá zařízení (šedě, s časem posledního výskytu), změnu IP u známého zařízení a jinou MAC na stejné IP. Souhrn je ve stavovém řádku, zmizelá jdou skrýt a historii rozsahu lze smazat tlačítkem **Zapomenout historii**. Sloupec Změna je i v CSV.
 

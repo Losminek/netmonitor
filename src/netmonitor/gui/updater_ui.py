@@ -18,7 +18,7 @@ from .widgets import show_dialog
 
 log = logging.getLogger(__name__)
 
-CHECK_INTERVAL_MS = 6 * 3600 * 1000
+CHECK_INTERVAL_MS = 3600 * 1000            # GitHub dovolí 60 dotazů za hodinu z jedné IP
 FIRST_CHECK_DELAY_MS = 20_000
 
 
@@ -93,20 +93,36 @@ class UpdateManager(QObject):
         if not info:
             return
         self._cancel = False
+        g = self.ctrl.cfg.general
+        src, allow_beta = g.update_url or upd.DEFAULT_SOURCE, g.receive_beta_updates
 
         def job():
+            # Zapamatovaná nabídka může být hodiny stará: před stažením se zeptat znovu a vzít nejnovější verzi.
+            target = info
             try:
-                return upd.download(info, data_dir() / "updates",
-                                    progress=lambda d, t: self.progress.emit(d, t),
-                                    cancelled=lambda: self._cancel)
+                latest = upd.check(src, allow_beta=allow_beta)
+                if latest is not None and upd.is_newer(latest.version, info.version):
+                    target = latest
             except upd.UpdateError as e:
-                return str(e)
+                log.info("Aktualizace: novější verzi nelze ověřit (%s), instaluji %s", e, info.version)
+            try:
+                return target, upd.download(target, data_dir() / "updates",
+                                            progress=lambda d, t: self.progress.emit(d, t),
+                                            cancelled=lambda: self._cancel)
+            except upd.UpdateError as e:
+                return target, str(e)
         self.ctrl._run_bg("update-download", job, self._downloaded)
 
     def cancel(self) -> None:
         self._cancel = True
 
     def _downloaded(self, res) -> None:
+        target, res = res if isinstance(res, tuple) else (self.info, res)
+        if target is not None and target is not self.info:
+            log.info("Aktualizace: místo %s se instaluje novější %s", self.info.version if self.info else "?",
+                     target.version)
+            self.info = target
+            self.available.emit(target)
         self.finished_download.emit(res)
         if isinstance(res, str):
             log.warning("Aktualizace: %s", res)
@@ -163,8 +179,20 @@ class UpdateDialog(QDialog):
         v.addLayout(row)
         mgr.progress.connect(self._progress)
         mgr.finished_download.connect(self._finished)
+        mgr.available.connect(self._refresh_if_idle)
+        self._downloading = False
 
     def open_for(self) -> None:
+        self._render()
+        show_dialog(self)
+        # Údaj z poslední kontroly může být starý – hned se zeptat znovu a okno obnovit.
+        self.mgr.check(manual=True)
+
+    def _refresh_if_idle(self, _info) -> None:
+        if self.isVisible() and not self._downloading:
+            self._render()
+
+    def _render(self) -> None:
         info = self.mgr.info
         self.bar.setVisible(False)
         self.status.clear()
@@ -189,7 +217,6 @@ class UpdateDialog(QDialog):
             if not selfinst:
                 self.status.setText("Automatická instalace je dostupná jen v nainstalované verzi pro Windows. "
                                     "Novou verzi stáhněte ze stránky vydání.")
-        show_dialog(self)
 
     def _set_auto(self, on: bool) -> None:
         cfg = self.mgr.ctrl.cfg.copy()
@@ -197,6 +224,7 @@ class UpdateDialog(QDialog):
         self.mgr.ctrl.update_config(cfg)
 
     def _install(self) -> None:
+        self._downloading = True
         self.btn_install.setEnabled(False)
         self.btn_skip.setEnabled(False)
         self.bar.setVisible(True)
@@ -211,7 +239,11 @@ class UpdateDialog(QDialog):
         self.status.setText(f"Staženo {done / 1048576:.1f} MB" + (f" z {total / 1048576:.1f} MB" if total else ""))
 
     def _finished(self, res) -> None:
+        if self.mgr.info is not None:
+            self.head.setText(f"<b style='color:#38d9ff;font-size:15px'>Instaluje se verze {self.mgr.info.version}</b>"
+                              f"<br>Nainstalovaná verze: {__version__}")
         if isinstance(res, str):
+            self._downloading = False
             self.bar.setVisible(False)
             self.btn_install.setEnabled(True)
             self.btn_skip.setEnabled(True)

@@ -84,8 +84,8 @@ if sys.platform == "darwin":
         info_plist={
             "CFBundleName": "NetMonitor",
             "CFBundleDisplayName": "NetMonitor",
-            "CFBundleShortVersionString": "1.4.8",
-            "CFBundleVersion": "1.4.8",
+            "CFBundleShortVersionString": "1.4.9",
+            "CFBundleVersion": "1.4.9",
             "LSUIElement": True,                      # bez ikony v Docku – widget + ikona v menu baru
             "NSHighResolutionCapable": True,
             "LSMinimumSystemVersion": "11.0",
