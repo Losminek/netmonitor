@@ -294,20 +294,55 @@ def tcp_open(ip: str, port: int, timeout: float = PORT_TIMEOUT_S) -> bool:
 
 # ---------------------------------------------------------------------------- ověření, že zařízení žije
 
-# Windows při odmítnutí (RST) zkouší spojení ještě dvakrát, „odmítnuto“ tak přijde až asi po 1 s.
-TCP_PROBE_TIMEOUT_S = 1.6 if sys.platform == "win32" else 0.8
+TCP_PROBE_TIMEOUT_S = 0.8
 DISCOVERY_PORTS = (22, 80, 443, 445, 3389)
+_SIO_TCP_INITIAL_RTO = 0x98000011          # _WSAIOW(IOC_VENDOR, 17), Windows 8+
+_win_fast_probe: bool | None = None
+
+
+def _windows_no_syn_retries(sock: socket.socket) -> bool:
+    """Windows po odmítnutí (RST) zkouší spojení ještě dvakrát a „odmítnuto“ ohlásí až asi po 2 s.
+
+    SIO_TCP_INITIAL_RTO s MaxSynRetransmissions = TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS to vypne.
+    """
+    import ctypes
+    from ctypes import wintypes
+    ws2 = ctypes.windll.ws2_32
+    ws2.WSAIoctl.argtypes = [ctypes.c_size_t, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p,
+                             wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p, ctypes.c_void_p]
+    ws2.WSAIoctl.restype = ctypes.c_int
+    params = struct.pack("<HBx", 0xFFFF, 0xFE)   # Rtt = výchozí, bez opakování SYN
+    buf = ctypes.create_string_buffer(params, len(params))
+    returned = wintypes.DWORD(0)
+    return ws2.WSAIoctl(sock.fileno(), _SIO_TCP_INITIAL_RTO, buf, len(params), None, 0,
+                        ctypes.byref(returned), None, None) == 0
 
 
 def tcp_probe(ip: str, port: int, timeout: float = TCP_PROBE_TIMEOUT_S) -> str | None:
     """"open", "refused" (zařízení žije, port je zavřený), nebo None (nic neodpovědělo)."""
+    global _win_fast_probe
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        with socket.create_connection((ip, port), timeout=timeout):
-            return "open"
+        if sys.platform == "win32":
+            try:
+                fast = _windows_no_syn_retries(sock)
+            except (OSError, AttributeError):
+                fast = False
+            if _win_fast_probe is None:
+                _win_fast_probe = fast
+                if not fast:
+                    log.info("Windows nepodporuje SIO_TCP_INITIAL_RTO; odmítnutí TCP se čeká déle")
+            if not fast:
+                timeout = max(timeout, 2.6)
+        sock.settimeout(timeout)
+        sock.connect((ip, port))
+        return "open"
     except ConnectionRefusedError:
         return "refused"
     except OSError:
         return None
+    finally:
+        sock.close()
 
 
 def windows_arp_probe(ip: str) -> str | None:

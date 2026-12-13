@@ -320,7 +320,9 @@ def test_tcp_probe_open_and_refused():
     port = server.getsockname()[1]
     assert netscan.tcp_probe("127.0.0.1", port) == "open"
     server.close()
+    t = time.monotonic()
     assert netscan.tcp_probe("127.0.0.1", port) == "refused"
+    assert time.monotonic() - t < 1.0              # i na Windows bez opakování SYN
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="SendARP je jen ve Windows")
