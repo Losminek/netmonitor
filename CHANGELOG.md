@@ -1,5 +1,8 @@
 # Změny
 
+## 1.4.8
+- **Skenovat síť – historie**: po každém dokončeném skenu se výsledek uloží (jen v tomto počítači, zvlášť pro každý rozsah). Další sken ukáže ve sloupci **Změna** nová zařízení, zmizelá zařízení (šedě, s časem posledního výskytu), změnu IP u známého zařízení a jinou MAC na stejné IP. Souhrn je ve stavovém řádku, zmizelá jdou skrýt a historii rozsahu lze smazat tlačítkem **Zapomenout historii**. Sloupec Změna je i v CSV.
+
 ## 1.4.7
 - **Skenovat síť – spolehlivější vyhledávání**: zařízení, která neodpovídají na ping, se ve vlastní síti ověřují čerstvým ARP dotazem (Windows: aktivní dotaz, Linux: potvrzený stav souseda). Starý záznam v tabulce ARP už vypnuté zařízení nezobrazí.
 - Mimo vlastní síť (jiná VLAN za routerem) se zařízení bez odpovědi na ping ověřují přes TCP; živé je i zařízení, které spojení odmítne. Firewall, který odmítá za všechny adresy, se pozná a ohlásí.

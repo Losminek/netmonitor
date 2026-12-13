@@ -180,8 +180,8 @@ def test_dialog_scans_adds_targets_and_exports(ctrl, monkeypatch, qapp):
     rows = {d.table.item(r, 0).data(256 + 1): r for r in range(d.table.rowCount())}
     assert "192.168.14.20" in rows and "192.168.14.1" in rows        # FakePinger odpovídá všem → 30 zařízení
     r = rows["192.168.14.20"]
-    assert d.table.item(r, 1).text() == "nas.lan" and d.table.item(r, 3).text() == "Synology"
-    assert d.table.item(r, 5).text() == "5001 DSM-S"
+    assert d.table.item(r, 2).text() == "nas.lan" and d.table.item(r, 4).text() == "Synology"
+    assert d.table.item(r, 6).text() == "5001 DSM-S"
     assert "(brána)" in d.table.item(rows["192.168.14.1"], 0).text()
     order = [d.table.item(i, 0).data(256 + 1) for i in range(d.table.rowCount())]
     assert order[:3] == ["192.168.14.1", "192.168.14.2", "192.168.14.3"]     # číselné řazení
@@ -203,7 +203,7 @@ def test_dialog_scans_adds_targets_and_exports(ctrl, monkeypatch, qapp):
     d.copy_selected()
     assert qapp.clipboard().text().startswith("192.168.14.20\tnas.lan\t00:11:32:0A:0B:0C\tSynology")
     csv_text = d.csv_text()
-    assert csv_text.splitlines()[0] == "IP;Název;MAC;Výrobce;Odezva (ms);Otevřené porty" and "Synology" in csv_text
+    assert csv_text.splitlines()[0] == "IP;Název;MAC;Výrobce;Odezva (ms);Otevřené porty;Změna" and "Synology" in csv_text
     d.range.setText("10.0.0.0/8")
     d.start()
     assert "nejvýš" in d.status.text() and not d.busy()
@@ -223,10 +223,10 @@ def test_idn_names_rtt_below_1ms_and_column_widths(ctrl, qapp, monkeypatch):
                          is_self=True))
     d._host(netscan.Host("192.168.14.65", 1.1, "1C:0B:8B:CA:CD:22", "Ubiquiti"))
     d._done(netscan.ScanStats(total=2, phase="done"))
-    assert d.table.item(0, 4).text() == "<1 ms"
+    assert d.table.item(0, 5).text() == "<1 ms"
     assert "<1;" in d.csv_text().splitlines()[1]
     fm = d.table.fontMetrics()
-    for col in (0, 2):
+    for col in (0, 3):
         assert d.table.columnWidth(col) >= fm.horizontalAdvance(d.table.item(0, col).text())
     d.close()
 
@@ -334,3 +334,88 @@ def test_windows_sendarp_signature():
     mac = netscan.windows_arp_probe(own)
     assert mac is None or re.fullmatch(r"([0-9A-F]{2}:){5}[0-9A-F]{2}", mac)
     assert netscan.windows_arp_probe("127.0.0.1") is None
+
+
+
+# ---------------------------------------------------------------------------- historie (1.4.8)
+def H(ip, mac="", name="", **kw):
+    return netscan.Host(ip, rtt_ms=1.0, mac=mac, name=name, **kw)
+
+
+def test_history_first_scan_then_changes(tmp_path):
+    from netmonitor.core import netscan_history as nh
+    hist = nh.History(tmp_path / "h.json")
+    first = [H("10.0.0.1", "AA:00:00:00:00:01"), H("10.0.0.2", "AA:00:00:00:00:02"),
+             H("10.0.0.3", "AA:00:00:00:00:03"), H("10.0.0.4", "AA:00:00:00:00:04")]
+    c = hist.compare("10.0.0.0/24", first)
+    assert c.previous_at == "" and all(ch.status == nh.SAME for ch in c.changes.values())
+    hist.save("10.0.0.0/24", first)
+
+    second = [H("10.0.0.1", "AA:00:00:00:00:01"),
+              H("10.0.0.22", "AA:00:00:00:00:02"),         # stejné zařízení, jiná IP
+              H("10.0.0.3", "BB:00:00:00:00:09"),          # na stejné IP jiné zařízení
+              H("10.0.0.9", "CC:00:00:00:00:05")]          # úplně nové
+    c = nh.History(tmp_path / "h.json").compare(" 10.0.0.0/24 ", second)   # načte se ze souboru
+    st = {ip: ch.status for ip, ch in c.changes.items()}
+    assert st == {"10.0.0.1": nh.SAME, "10.0.0.22": nh.IP_CHANGED, "10.0.0.3": nh.MAC_CHANGED,
+                  "10.0.0.9": nh.NEW, "10.0.0.4": nh.GONE}
+    assert c.changes["10.0.0.22"].detail == "dříve 10.0.0.2"
+    assert c.changes["10.0.0.3"].detail == "dříve MAC AA:00:00:00:00:03"
+    assert [h.ip for h in c.gone] == ["10.0.0.4"] and c.gone[0].via == "history"
+    assert c.count(nh.GONE) == 1 and c.previous_at
+
+
+def test_history_remembers_devices_seen_earlier_and_is_per_range(tmp_path):
+    from netmonitor.core import netscan_history as nh
+    hist = nh.History(tmp_path / "h.json")
+    hist.save("10.0.0.0/24", [H("10.0.0.5", "AA:00:00:00:00:05")])
+    hist.save("10.0.0.0/24", [H("10.0.0.6", "AA:00:00:00:00:06")])          # .5 tehdy chyběl
+    c = hist.compare("10.0.0.0/24", [H("10.0.0.5", "AA:00:00:00:00:05"), H("10.0.0.6", "AA:00:00:00:00:06")])
+    assert c.changes["10.0.0.5"].status == nh.SAME                           # vrátil se, není „nové“
+    other = hist.compare("10.9.0.0/24", [H("10.9.0.1", "AA:00:00:00:00:05")])
+    assert other.previous_at == ""
+    # bez MAC (za routerem) se zařízení pozná podle IP
+    hist.save("10.9.0.0/24", [H("10.9.0.1"), H("10.9.0.2")])
+    c = hist.compare("10.9.0.0/24", [H("10.9.0.1"), H("10.9.0.3")])
+    assert {ip: ch.status for ip, ch in c.changes.items()} == {"10.9.0.1": nh.SAME, "10.9.0.3": nh.NEW,
+                                                               "10.9.0.2": nh.GONE}
+    hist.forget("10.9.0.0/24")
+    assert hist.compare("10.9.0.0/24", [H("10.9.0.1")]).previous_at == ""
+
+
+def test_history_survives_corrupt_file(tmp_path):
+    from netmonitor.core import netscan_history as nh
+    (tmp_path / "h.json").write_text("{nesmysl", encoding="utf-8")
+    hist = nh.History(tmp_path / "h.json")
+    assert hist.compare("10.0.0.0/24", [H("10.0.0.1")]).previous_at == ""
+    hist.save("10.0.0.0/24", [H("10.0.0.1")])
+    assert nh.History(tmp_path / "h.json").last("10.0.0.0/24")["hosts"][0]["ip"] == "10.0.0.1"
+
+
+def test_dialog_shows_new_gone_and_changed(ctrl, qapp, tmp_path):
+    from netmonitor.core import netscan_history as nh
+    from netmonitor.gui.netscan_dialog import C_CHANGE, NetScanDialog
+    d = NetScanDialog(ctrl)
+    d.history = nh.History(tmp_path / "h.json")
+    d.history.save("192.168.14.0/24", [H("192.168.14.10", "00:11:32:0A:0B:0C", "nas"),
+                                       H("192.168.14.20", "B8:27:EB:00:00:01", "pi")])
+    d._scan_range = "192.168.14.0/24"
+    d._host(H("192.168.14.11", "00:11:32:0A:0B:0C", "nas"))
+    d._host(H("192.168.14.30", "DC:A6:32:00:00:02", "novy"))
+    d._done(netscan.ScanStats(total=254, phase="done"))
+    rows = {d.table.item(r, 0).data(256 + 1): r for r in range(d.table.rowCount())}
+    assert d.table.item(rows["192.168.14.11"], C_CHANGE).text() == "změna IP (dříve 192.168.14.10)"
+    assert d.table.item(rows["192.168.14.30"], C_CHANGE).text() == "● nové"
+    gone = rows["192.168.14.20"]
+    assert d.table.item(gone, C_CHANGE).text().startswith("zmizelo (naposledy")
+    assert "1 nová, 1 zmizelá, 1 se změnou IP" in d.status.text()
+    assert not d.table.isRowHidden(gone)
+    d.show_gone.setChecked(False)
+    assert d.table.isRowHidden(gone)
+    csv_lines = d.csv_text().splitlines()
+    assert csv_lines[0].endswith(";Změna") and any(l.endswith(";nové") for l in csv_lines)
+    # uložený je jen skutečný výsledek (bez zmizelých) → další stejný sken: .20 už není „zmizelé“ znovu
+    assert {h["ip"] for h in d.history.last("192.168.14.0/24")["hosts"]} == {"192.168.14.11", "192.168.14.30"}
+    d.forget_history()
+    assert d.history.last("192.168.14.0/24") is None
+    d.close()
