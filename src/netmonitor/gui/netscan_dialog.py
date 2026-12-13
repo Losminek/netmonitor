@@ -54,12 +54,17 @@ class NetScanDialog(QDialog):
         v = QVBoxLayout(self)
 
         top = QHBoxLayout()
+        top.addWidget(QLabel("Karta"))
+        self.adapter = QComboBox()
+        self.adapter.setToolTip("Síťová karta, podle které se předvyplní rozsah a pozná vlastní síť (ARP)")
+        self.adapter.activated.connect(lambda _i: self.fill_default_range())
+        top.addWidget(self.adapter)
         top.addWidget(QLabel("Rozsah"))
         self.range = QLineEdit()
         self.range.setPlaceholderText("192.168.1.0/24, 192.168.1.10-50 nebo jedna adresa")
         self.range.returnPressed.connect(self.start)
         top.addWidget(self.range, 1)
-        self.btn_reset = QPushButton("Podle síťové karty")
+        self.btn_reset = QPushButton("Podle karty")
         self.btn_reset.setToolTip("Znovu načíst rozsah z aktivní síťové karty")
         self.btn_reset.clicked.connect(self.fill_default_range)
         top.addWidget(self.btn_reset)
@@ -133,13 +138,49 @@ class NetScanDialog(QDialog):
         self._items: dict[str, QTableWidgetItem] = {}
         self._cancel = False
         self._thread: threading.Thread | None = None
+        self.fill_adapters()
         self.fill_default_range()
         self._buttons()
 
     # ------------------------------------------------------------------ rozsah a stav
     def _active(self):
+        """Vybraná síťová karta (výchozí je aktivní karta s výchozí trasou)."""
         snap = self.ctrl.network
+        name = self.adapter.currentData()
+        if snap and name:
+            for iface in snap.interfaces:
+                if iface.name == name:
+                    return iface
         return snap.active if snap else None
+
+    def fill_adapters(self) -> None:
+        snap = self.ctrl.network
+        current = self.adapter.currentData()
+        self.adapter.clear()
+        if not snap:
+            return
+        cards = [i for i in snap.interfaces if i.is_up and any(not ip.startswith(("127.", "169.254.")) for ip in i.ipv4)]
+        if snap.active and snap.active not in cards:
+            cards.insert(0, snap.active)
+        for iface in cards:
+            ip = next((a for a in iface.ipv4 if not a.startswith(("127.", "169.254."))), "")
+            mark = "  ★" if snap.active and iface.name == snap.active.name else ""
+            self.adapter.addItem(f"{iface.display_name} ({ip}){mark}", iface.name)
+        keep = self.adapter.findData(current) if current else -1
+        active = self.adapter.findData(snap.active.name) if snap.active else -1
+        self.adapter.setCurrentIndex(keep if keep >= 0 else max(active, 0))
+
+    def _local_net(self, iface) -> str:
+        if iface is None:
+            return ""
+        for ip, mask in zip(iface.ipv4, iface.ipv4_masks or ("",) * len(iface.ipv4)):
+            if ip.startswith(("127.", "169.254.")):
+                continue
+            try:
+                return str(ipaddress.IPv4Network(f"{ip}/{mask or 24}", strict=False))
+            except ValueError:
+                continue
+        return ""
 
     def fill_default_range(self) -> None:
         text, note = netscan.default_range(self._active())
@@ -154,8 +195,10 @@ class NetScanDialog(QDialog):
         for t in self.ctrl.cfg.ping.targets:
             if t.is_section:
                 self.section.addItem(t.name, t.id)
-        if not self.busy() and not self.hosts:
-            self.fill_default_range()
+        if not self.busy():
+            self.fill_adapters()
+            if not self.hosts:
+                self.fill_default_range()
 
     def busy(self) -> bool:
         return bool(self._thread and self._thread.is_alive())
@@ -170,6 +213,7 @@ class NetScanDialog(QDialog):
         self.range.setEnabled(not self.busy())
         self.ports.setEnabled(not self.busy())
         self.btn_reset.setEnabled(not self.busy())
+        self.adapter.setEnabled(not self.busy())
 
     # ------------------------------------------------------------------ sken
     def _toggle(self) -> None:
@@ -208,7 +252,8 @@ class NetScanDialog(QDialog):
                 stats = netscan.scan(addresses, ping, self.bridge.host.emit, cancelled=lambda: self._cancel,
                                      on_progress=self.bridge.progress.emit, ports=with_ports, self_ip=self_ip,
                                      self_mac=active.mac if active else "",
-                                     gateway=(active.gateway or "") if active else "")
+                                     gateway=(active.gateway or "") if active else "",
+                                     local_net=self._local_net(active))
             except Exception as exc:  # noqa: BLE001
                 log.exception("netscan")
                 stats = netscan.ScanStats(phase="error", errors=[str(exc)])
@@ -240,8 +285,15 @@ class NetScanDialog(QDialog):
         self.table.item(row, 2).setText(host.mac)
         self.table.item(row, 3).setText(host.vendor)
         rtt = self.table.item(row, 4)
-        rtt.setText(fmt_rtt(host.rtt_ms) if host.rtt_ms is not None else "jen ARP")
-        rtt.setToolTip("" if host.rtt_ms is not None else "Na ping neodpovídá (firewall), ale v síti je – odpověděl na ARP.")
+        if host.rtt_ms is not None:
+            rtt.setText(fmt_rtt(host.rtt_ms))
+            rtt.setToolTip("")
+        elif host.via == "tcp":
+            rtt.setText("jen TCP")
+            rtt.setToolTip("Na ping neodpovídá, ale odpověděl na TCP spojení (i odmítnutí znamená, že zařízení běží).")
+        else:
+            rtt.setText("jen ARP")
+            rtt.setToolTip("Na ping neodpovídá (firewall), ale právě odpověděl na ARP dotaz – je v síti.")
         rtt.setData(Qt.ItemDataRole.UserRole, host.rtt_ms)
         self.table.item(row, 5).setText(host.ports_text)
         self.table.setSortingEnabled(sorting)
@@ -254,7 +306,10 @@ class NetScanDialog(QDialog):
         elif stats.phase == "arp":
             self.fit_columns()
             self.bar.setValue(600)
-            self.status.setText("Čtu tabulku ARP (MAC adresy)…")
+            self.status.setText("Ověřuji přes ARP zařízení, která neodpovídají na ping…")
+        elif stats.phase == "tcp":
+            self.bar.setValue(650)
+            self.status.setText("Mimo vlastní síť: ověřuji zařízení přes TCP…")
         elif stats.phase == "details" and stats.detail_total:
             self.bar.setValue(600 + int(400 * stats.detail_done / stats.detail_total))
             what = "názvy a porty" if self.ports.isChecked() else "názvy"
@@ -272,15 +327,16 @@ class NetScanDialog(QDialog):
         self.btn_run.setEnabled(True)
         self.fit_columns()
         silent = sum(1 for h in self.hosts.values() if h.rtt_ms is None)
+        warn = (" <span style='color:#ffb454'>⚠ " + " ".join(stats.errors[:2]) + "</span>") if stats.errors else ""
         if stats.phase == "error":
             self.status.setText(f"<span style='color:#ff6b78'>✖ {'; '.join(stats.errors)}</span>")
         elif stats.phase == "cancelled":
             self.status.setText(f"Zastaveno. Nalezeno {len(self.hosts)} zařízení.")
         else:
             self.bar.setValue(1000)
-            extra = f", z toho {silent} neodpovídá na ping (nalezeno přes ARP)" if silent else ""
+            extra = f", z toho {silent} neodpovídá na ping (ověřeno přes ARP/TCP)" if silent else ""
             self.status.setText(f"✔ Hotovo: {len(self.hosts)} zařízení v {stats.total} adresách{extra}. "
-                                "Dvojklik otevře webové rozhraní zařízení.")
+                                f"Dvojklik otevře webové rozhraní zařízení.{warn}")
         self._buttons()
 
     # ------------------------------------------------------------------ akce

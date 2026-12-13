@@ -1,5 +1,10 @@
 # Změny
 
+## 1.4.7
+- **Skenovat síť – spolehlivější vyhledávání**: zařízení, která neodpovídají na ping, se ve vlastní síti ověřují čerstvým ARP dotazem (Windows: aktivní dotaz, Linux: potvrzený stav souseda). Starý záznam v tabulce ARP už vypnuté zařízení nezobrazí.
+- Mimo vlastní síť (jiná VLAN za routerem) se zařízení bez odpovědi na ping ověřují přes TCP; živé je i zařízení, které spojení odmítne. Firewall, který odmítá za všechny adresy, se pozná a ohlásí.
+- Výběr síťové karty pro rozsah; tlačítko Zastavit přeruší sken okamžitě i během pomalých dotazů DNS.
+
 ## 1.4.6
 - Skenovat síť: šířky sloupců se po skenu přizpůsobí obsahu (MAC, „tento počítač“, dlouhé názvy); názvy s diakritikou se z DNS zobrazí čitelně místo `xn--…`.
 - Odezva pod 1 ms (Windows ji hlásí jako 0) se zobrazuje jako „<1 ms“ místo „0.00 ms“, ve skenu i ve widgetu.
