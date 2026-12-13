@@ -6,20 +6,35 @@ import io
 import ipaddress
 import logging
 import threading
+from datetime import datetime
 
 from PySide6.QtCore import QObject, Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QGuiApplication
+from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout,
                                QHeaderView, QLabel, QLineEdit, QMenu, QProgressBar, QPushButton, QTableWidget,
                                QTableWidgetItem, QVBoxLayout)
 
-from ..core import netscan, target_order
+from ..core import netscan, netscan_history, target_order
 from ..core.config import PingTarget
 from . import theme
 from .ping_panel import fmt_rtt
 
 log = logging.getLogger(__name__)
-COLS = ["IP adresa", "Název", "MAC", "Výrobce", "Odezva", "Otevřené porty"]
+COLS = ["IP adresa", "Změna", "Název", "MAC", "Výrobce", "Odezva", "Otevřené porty"]
+C_IP, C_CHANGE, C_NAME, C_MAC, C_VENDOR, C_RTT, C_PORTS = range(len(COLS))
+CHANGE_STYLE = {   # stav → (text, barva)
+    netscan_history.NEW: ("● nové", "#4ade80"),
+    netscan_history.IP_CHANGED: ("změna IP", "#ffb454"),
+    netscan_history.MAC_CHANGED: ("jiná MAC", "#ff6b78"),
+    netscan_history.GONE: ("zmizelo", "#8a94a6"),
+}
+
+
+def _when(iso: str) -> str:
+    try:
+        return datetime.fromisoformat(iso).astimezone().strftime("%d.%m. %H:%M")
+    except ValueError:
+        return iso
 
 
 class _Bridge(QObject):
@@ -72,6 +87,11 @@ class NetScanDialog(QDialog):
         self.ports.setChecked(True)
         self.ports.setToolTip("Zkusí běžné služby (" + ", ".join(f"{p} {n}" for p, n in netscan.PORTS) + ")")
         top.addWidget(self.ports)
+        self.show_gone = QCheckBox("Zmizelá")
+        self.show_gone.setChecked(True)
+        self.show_gone.setToolTip("Zobrazit i zařízení z minulého skenu tohoto rozsahu, která teď nebyla nalezena")
+        self.show_gone.toggled.connect(self._apply_gone_visibility)
+        top.addWidget(self.show_gone)
         self.btn_run = QPushButton("Skenovat")
         self.btn_run.setProperty("accent", True)
         self.btn_run.clicked.connect(self._toggle)
@@ -118,13 +138,16 @@ class NetScanDialog(QDialog):
         self.btn_web.clicked.connect(self.open_web)
         self.btn_copy = QPushButton("Kopírovat")
         self.btn_copy.clicked.connect(self.copy_selected)
+        self.btn_forget = QPushButton("Zapomenout historii")
+        self.btn_forget.setToolTip("Smazat uložený minulý sken tohoto rozsahu; příští sken bude brán jako první")
+        self.btn_forget.clicked.connect(self.forget_history)
         self.btn_csv = QPushButton("Uložit CSV…")
         self.btn_csv.clicked.connect(self.save_csv)
         close = QPushButton("Zavřít")
         close.clicked.connect(self.close)
         actions.addWidget(QLabel("Sekce"))
         actions.addWidget(self.section)
-        for b in (self.btn_add, self.btn_web, self.btn_copy, self.btn_csv):
+        for b in (self.btn_add, self.btn_web, self.btn_copy, self.btn_csv, self.btn_forget):
             actions.addWidget(b)
         actions.addStretch(1)
         actions.addWidget(close)
@@ -135,6 +158,9 @@ class NetScanDialog(QDialog):
         self.bridge.progress.connect(self._progress)
         self.bridge.done.connect(self._done)
         self.hosts: dict[str, netscan.Host] = {}
+        self.changes: dict[str, netscan_history.Change] = {}
+        self.history = netscan_history.History()
+        self._scan_range = ""
         self._items: dict[str, QTableWidgetItem] = {}
         self._cancel = False
         self._thread: threading.Thread | None = None
@@ -235,7 +261,9 @@ class NetScanDialog(QDialog):
         active = self._active()
         self_ip = next((ip for ip in (active.ipv4 if active else ()) if ip in set(addresses)), "")
         self.hosts.clear()
+        self.changes.clear()
         self._items.clear()
+        self._scan_range = self.range.text()
         self.table.setRowCount(0)
         self.bar.setValue(0)
         self._cancel = False
@@ -274,18 +302,21 @@ class NetScanDialog(QDialog):
             item = _IpItem()
             self.table.setItem(row, 0, item)
             for col in range(1, len(COLS)):
-                self.table.setItem(row, col, _RttItem() if col == 4 else QTableWidgetItem())
+                self.table.setItem(row, col, _RttItem() if col == C_RTT else QTableWidgetItem())
             self._items[host.ip] = item
         row = item.row()
         label = host.ip + ("  (tento počítač)" if host.is_self else "  (brána)" if host.is_gateway else "")
         item.setText(label)
         item.setData(Qt.ItemDataRole.UserRole, int(ipaddress.IPv4Address(host.ip)))
         item.setData(Qt.ItemDataRole.UserRole + 1, host.ip)
-        self.table.item(row, 1).setText(host.name)
-        self.table.item(row, 2).setText(host.mac)
-        self.table.item(row, 3).setText(host.vendor)
-        rtt = self.table.item(row, 4)
-        if host.rtt_ms is not None:
+        self.table.item(row, C_NAME).setText(host.name)
+        self.table.item(row, C_MAC).setText(host.mac)
+        self.table.item(row, C_VENDOR).setText(host.vendor)
+        rtt = self.table.item(row, C_RTT)
+        if host.via == "history":
+            rtt.setText("—")
+            rtt.setToolTip("Nalezeno minule, teď neodpovídá.")
+        elif host.rtt_ms is not None:
             rtt.setText(fmt_rtt(host.rtt_ms))
             rtt.setToolTip("")
         elif host.via == "tcp":
@@ -295,7 +326,7 @@ class NetScanDialog(QDialog):
             rtt.setText("jen ARP")
             rtt.setToolTip("Na ping neodpovídá (firewall), ale právě odpověděl na ARP dotaz – je v síti.")
         rtt.setData(Qt.ItemDataRole.UserRole, host.rtt_ms)
-        self.table.item(row, 5).setText(host.ports_text)
+        self.table.item(row, C_PORTS).setText(host.ports_text)
         self.table.setSortingEnabled(sorting)
         self._buttons()
 
@@ -331,13 +362,66 @@ class NetScanDialog(QDialog):
         if stats.phase == "error":
             self.status.setText(f"<span style='color:#ff6b78'>✖ {'; '.join(stats.errors)}</span>")
         elif stats.phase == "cancelled":
-            self.status.setText(f"Zastaveno. Nalezeno {len(self.hosts)} zařízení.")
+            self.status.setText(f"Zastaveno. Nalezeno {len(self.hosts)} zařízení (přerušený sken se do historie "
+                                "neukládá).")
         else:
             self.bar.setValue(1000)
+            found = len(self.hosts)
             extra = f", z toho {silent} neodpovídá na ping (ověřeno přes ARP/TCP)" if silent else ""
-            self.status.setText(f"✔ Hotovo: {len(self.hosts)} zařízení v {stats.total} adresách{extra}. "
-                                f"Dvojklik otevře webové rozhraní zařízení.{warn}")
+            summary = self._compare_with_history()
+            self.status.setText(f"✔ Hotovo: {found} zařízení v {stats.total} adresách{extra}. {summary}{warn}")
         self._buttons()
+
+    # ------------------------------------------------------------------ historie
+    def _compare_with_history(self) -> str:
+        present = list(self.hosts.values())
+        comparison = self.history.compare(self._scan_range, present)
+        self.history.save(self._scan_range, present)
+        self.changes = dict(comparison.changes)
+        for host in comparison.gone:
+            self._host(host)
+        for ip, change in self.changes.items():
+            self._show_change(ip, change)
+        self._apply_gone_visibility()
+        self.fit_columns()
+        if not comparison.previous_at:
+            return "První sken tohoto rozsahu – příště uvidíš, co přibylo nebo zmizelo."
+        parts = [f"{n} {label}" for n, label in (
+            (comparison.count(netscan_history.NEW), "nová"),
+            (comparison.count(netscan_history.GONE), "zmizelá"),
+            (comparison.count(netscan_history.IP_CHANGED), "se změnou IP"),
+            (comparison.count(netscan_history.MAC_CHANGED), "s jinou MAC")) if n]
+        since = f"Od skenu {_when(comparison.previous_at)}: "
+        return since + (", ".join(parts) if parts else "beze změn") + "."
+
+    def _show_change(self, ip: str, change: netscan_history.Change) -> None:
+        item = self._items.get(ip)
+        if item is None:
+            return
+        row = item.row()
+        cell = self.table.item(row, C_CHANGE)
+        text, color = CHANGE_STYLE.get(change.status, ("", ""))
+        if change.status == netscan_history.GONE and change.last_seen:
+            text = f"zmizelo (naposledy {_when(change.last_seen)})"
+        elif change.detail and change.status != netscan_history.GONE:
+            text = f"{text} ({change.detail})"
+        cell.setText(text)
+        if color:
+            cell.setForeground(QColor(color))
+        if change.status == netscan_history.GONE:
+            for col in range(len(COLS)):
+                self.table.item(row, col).setForeground(QColor(color))
+
+    def _apply_gone_visibility(self) -> None:
+        for ip, change in self.changes.items():
+            item = self._items.get(ip)
+            if item is not None and change.status == netscan_history.GONE:
+                self.table.setRowHidden(item.row(), not self.show_gone.isChecked())
+
+    def forget_history(self) -> None:
+        text = self._scan_range or self.range.text()
+        self.history.forget(text)
+        self.status.setText(f"Historie rozsahu {text.strip()} smazána. Příští sken bude brán jako první.")
 
     # ------------------------------------------------------------------ akce
     def selected_hosts(self) -> list[netscan.Host]:
@@ -383,8 +467,15 @@ class NetScanDialog(QDialog):
             QDesktopServices.openUrl(QUrl(url))
 
     def _rows(self, hosts: list[netscan.Host]) -> list[list[str]]:
+        def change(ip: str) -> str:
+            c = self.changes.get(ip)
+            if c is None or c.status == netscan_history.SAME:
+                return ""
+            label = CHANGE_STYLE[c.status][0].lstrip("● ")
+            return f"{label} ({c.detail})" if c.detail and c.status != netscan_history.GONE else label
         return [[h.ip, h.name, h.mac, h.vendor,
-                 "" if h.rtt_ms is None else "<1" if h.rtt_ms <= 0 else f"{h.rtt_ms:.1f}", h.ports_text]
+                 "" if h.rtt_ms is None else "<1" if h.rtt_ms <= 0 else f"{h.rtt_ms:.1f}", h.ports_text,
+                 change(h.ip)]
                 for h in sorted(hosts, key=lambda h: h.sort_key)]
 
     def copy_selected(self) -> None:
@@ -395,7 +486,7 @@ class NetScanDialog(QDialog):
     def csv_text(self) -> str:
         buf = io.StringIO()
         writer = csv.writer(buf, delimiter=";")
-        writer.writerow(["IP", "Název", "MAC", "Výrobce", "Odezva (ms)", "Otevřené porty"])
+        writer.writerow(["IP", "Název", "MAC", "Výrobce", "Odezva (ms)", "Otevřené porty", "Změna"])
         writer.writerows(self._rows(list(self.hosts.values())))
         return buf.getvalue()
 
