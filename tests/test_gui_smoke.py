@@ -105,6 +105,7 @@ def test_dialog_entry_points_use_activation(ctrl, monkeypatch, kind):
         open_dialog = d.open_for
     elif kind == "update":
         module = updater_ui
+        monkeypatch.setattr(updater_ui.upd, "check", _offline_check)   # okno se samo ptá GitHubu
         d = updater_ui.UpdateDialog(updater_ui.UpdateManager(ctrl))
         open_dialog = d.open_for
     elif kind == "traceroute":
@@ -349,8 +350,15 @@ def test_ipconfig_dialog_prefill_and_validation(ctrl, monkeypatch):
     d.close()
 
 
-def test_update_badge_menu_and_dialog(ctrl):
+def _offline_check(src, allow_beta=False):
+    from netmonitor.core.updater import UpdateError
+    raise UpdateError("test: bez sítě")
+
+
+def test_update_badge_menu_and_dialog(ctrl, monkeypatch):
+    from netmonitor.core import updater
     from netmonitor.core.updater import UpdateInfo
+    monkeypatch.setattr(updater, "check", _offline_check)
     from netmonitor.gui.main_widget import MainWidget
     from netmonitor.gui.updater_ui import AboutDialog, UpdateDialog, UpdateManager
     w = MainWidget(ctrl)
@@ -373,6 +381,39 @@ def test_update_badge_menu_and_dialog(ctrl):
     a.show()
     d.close()
     a.close()
+
+
+def test_update_installs_newest_version_not_the_stale_offer(ctrl, monkeypatch):
+    """Nabídka 1.4.7 z kontroly před hodinami: instalace se zeptá znovu a stáhne 1.4.8."""
+    from netmonitor.core import updater as upd
+    from netmonitor.gui.updater_ui import CHECK_INTERVAL_MS, UpdateDialog, UpdateManager
+    assert CHECK_INTERVAL_MS == 3600 * 1000
+    monkeypatch.setattr(ctrl, "_run_bg", lambda key, fn, done=None: done(fn()) if done else fn())
+    old = upd.UpdateInfo(version="9.9.7", page_url="https://github.com/x/y/releases/tag/v9.9.7")
+    new = upd.UpdateInfo(version="9.9.8", page_url="https://github.com/x/y/releases/tag/v9.9.8")
+    checks = []
+    monkeypatch.setattr(upd, "check", lambda src, allow_beta=False: checks.append(src) or new)
+    downloaded = []
+    monkeypatch.setattr(upd, "download", lambda info, *a, **k: downloaded.append(info.version) or "test: nestahuji")
+    mgr = UpdateManager(ctrl)
+    mgr._checked((old, ""), manual=False)
+    seen = []
+    mgr.available.connect(seen.append)
+    d = UpdateDialog(mgr)
+    d.open_for()                                     # otevření okna samo zkontroluje znovu
+    assert mgr.info is new and "9.9.8" in d.head.text() and len(checks) == 1
+    mgr.info = old                                   # nabídka zastarala i v okně
+    d._install()
+    assert downloaded == ["9.9.8"] and mgr.info is new and seen[-1] is new
+    assert "9.9.8" in d.head.text() and "nestahuji" in d.status.text()
+    # když GitHub neodpoví, nainstaluje se zapamatovaná verze
+    def fail(src, allow_beta=False):
+        raise upd.UpdateError("offline")
+    monkeypatch.setattr(upd, "check", fail)
+    mgr.info = old
+    mgr.download_and_install()
+    assert downloaded[-1] == "9.9.7"
+    d.close()
 
 
 def test_background_transparency_menu(ctrl):
